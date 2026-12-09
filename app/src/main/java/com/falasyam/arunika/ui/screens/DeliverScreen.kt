@@ -46,6 +46,7 @@ import androidx.media3.transformer.*
 import androidx.media3.transformer.Composition as MediaComposition
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.Presentation
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.common.util.Size
 import android.graphics.Typeface
@@ -74,6 +75,10 @@ import java.nio.ByteOrder
 import java.io.File
 import kotlin.math.roundToInt
 import androidx.media3.effect.SpeedChangeEffect
+import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.VideoEncoderSettings
+
+private const val TITLE_TIMELINE_FRAME_RATE = 30
 
 private suspend fun publishExportToMovies(context: android.content.Context, renderedFile: File, fileName: String): String =
     withContext(Dispatchers.IO) {
@@ -156,7 +161,6 @@ fun DeliverScreen(
     }
     var resolution by state::resolution
     var codec by state::codec
-    var fps by state::frameRate
     var bitrate by state::bitrateMbps
     var isExporting by state::isExporting
     var progress by state::exportProgress
@@ -166,8 +170,13 @@ fun DeliverScreen(
     var activeExportAssetsDirectory by remember { mutableStateOf<File?>(null) }
     var lastExportedPath by remember { mutableStateOf<String?>(null) }
 
-    // Estimasi ukuran file (durasi 19 detik)
-    val estimatedSizeMb = (19 * bitrate / 8).toInt()
+    val renderDurationMs = videoClips
+        .filter { it.mediaType != ClipMediaType.AUDIO }
+        .maxOfOrNull { it.startOffsetMs + it.durationMs }
+        ?.coerceAtLeast(0L) ?: 0L
+    val estimatedSizeMb = (
+        renderDurationMs / 1000f * (bitrate + 0.128f) / 8f
+    ).roundToInt()
 
     Column(
         modifier = Modifier
@@ -196,7 +205,7 @@ fun DeliverScreen(
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                         Text(
-                            text = "${resolution.label} • ${fps} FPS • ${codec.label}",
+                            text = "${resolution.label} • FPS sumber • ${codec.label}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                         )
@@ -240,29 +249,11 @@ fun DeliverScreen(
             }
         }
 
-        // 3. Pemilihan Framerate (FPS)
         Text(
-            text = "Frame Rate (FPS)",
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+            text = "Frame rate mengikuti klip sumber. Frame timeline teks dan keyframe menggunakan 30 fps.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf(24, 30, 60).forEach { targetFps ->
-                val isSelected = targetFps == fps
-                FilterChip(
-                    selected = isSelected,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        fps = targetFps
-                        state.frameRate = targetFps
-                    },
-                    label = { Text("$targetFps fps") },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
 
         // 4. Codec & Pipeline Color Space
         Card(
@@ -277,7 +268,9 @@ fun DeliverScreen(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
 
-                ExportCodec.values().forEach { c ->
+                ExportCodec.values()
+                    .filter { it != ExportCodec.PRORES_PROXY }
+                    .forEach { c ->
                     val isSelected = c == codec
                     Row(
                         modifier = Modifier
@@ -456,7 +449,7 @@ fun DeliverScreen(
                                         gapMs,
                                         titleElements,
                                         keyframes,
-                                        fps,
+                                        TITLE_TIMELINE_FRAME_RATE,
                                         timelineCursorMs,
                                         customFontDirectory
                                     )
@@ -470,7 +463,7 @@ fun DeliverScreen(
                                         clip.durationMs,
                                         titleElements,
                                         keyframes,
-                                        fps,
+                                        TITLE_TIMELINE_FRAME_RATE,
                                         clip.startOffsetMs,
                                         customFontDirectory
                                     )
@@ -485,7 +478,7 @@ fun DeliverScreen(
                                         colorStudioState = colorStudioState,
                                         titleElements = titleElements,
                                         keyframes = keyframes,
-                                        frameRate = fps,
+                                        frameRate = TITLE_TIMELINE_FRAME_RATE,
                                         customFontDirectory = customFontDirectory
                                     )
                                 )
@@ -518,24 +511,45 @@ fun DeliverScreen(
                                         colorStudioState = null,
                                         titleElements = emptyList(),
                                         keyframes = emptyList(),
-                                        frameRate = fps,
+                                        frameRate = TITLE_TIMELINE_FRAME_RATE,
                                         customFontDirectory = customFontDirectory
                                     )
                                 )
                                 compositionSequences.add(EditedMediaItemSequence(audioSequenceItems))
                             }
                         val composition = MediaComposition.Builder(compositionSequences)
+                            .setEffects(
+                                Effects(
+                                    emptyList(),
+                                    listOf(
+                                        Presentation.createForWidthAndHeight(
+                                            resolution.width,
+                                            resolution.height,
+                                            Presentation.LAYOUT_SCALE_TO_FIT
+                                        )
+                                    )
+                                )
+                            )
                             .experimentalSetForceAudioTrack(true)
                             .build()
 
-                        val selectedVideoMime = if (codec == ExportCodec.H265_10BIT) {
-                            MimeTypes.VIDEO_H265
-                        } else {
-                            MimeTypes.VIDEO_H264
+                        val selectedVideoMime = when (codec) {
+                            ExportCodec.H264 -> MimeTypes.VIDEO_H264
+                            ExportCodec.H265 -> MimeTypes.VIDEO_H265
+                            ExportCodec.PRORES_PROXY -> error("Apple ProRes export is not supported.")
                         }
+                        val encoderFactory = DefaultEncoderFactory.Builder(context)
+                            .setEnableFallback(false)
+                            .setRequestedVideoEncoderSettings(
+                                VideoEncoderSettings.Builder()
+                                    .setBitrate((bitrate * 1_000_000f).roundToInt())
+                                    .build()
+                            )
+                            .build()
 
                         val transformer = Transformer.Builder(context)
                             .setVideoMimeType(selectedVideoMime)
+                            .setEncoderFactory(encoderFactory)
                             .addListener(object : Transformer.Listener {
                                 override fun onCompleted(composition: androidx.media3.transformer.Composition, exportResult: ExportResult) {
                                     activeTransformer = null

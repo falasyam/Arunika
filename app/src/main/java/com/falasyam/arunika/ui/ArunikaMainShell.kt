@@ -605,6 +605,7 @@ fun ArunikaEditorShell(
                                 keyframeState = keyframeState,
                                 currentVideoUri = currentVideoUri,
                                 onVideoUriChanged = { currentVideoUri = it },
+                                masterVolume = audioState.masterVolume,
                                 isPlaying = isPlaying,
                                                             onTogglePlay = { isPlaying = !isPlaying },
                                                             sharedExoPlayer = sharedExoPlayer

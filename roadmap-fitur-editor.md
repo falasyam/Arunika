@@ -26,10 +26,10 @@ Rincian status implementasi ada di [bug-audit.md](./bug-audit.md). Audit mencata
 Prioritas yang masih terbuka:
 
 - Timeline saat ini berpusat pada satu track video/foto V1 dan satu track audio A1; V2 dipakai untuk title, belum menjadi track overlay video umum.
-- Preview audio A1 belum diputar dan disinkronkan pada timeline.
+- Preview audio timeline kini mengikuti playhead, offset/trim, speed, gain/mute, dan master volume; preview simultan dibatasi empat klip sampai batas perangkat tervalidasi. Waveform aktual dan validasi drift masih terbuka.
 - Klip video/foto yang bertumpuk dan beberapa track audio yang diputar bersamaan belum menjadi workflow multitrack penuh.
 - Voice Isolation, De-Reverb, dan Auto-Ducking belum menjadi pemrosesan audio nyata.
-- Kontrol untuk mengedit seluruh properti keyframe belum lengkap.
+- Kontrol dasar keyframe transform tersedia; keyframe masih global (belum terkait ke klip/teks) dan editor kurva belum ada.
 - Log perangkat baru saja mencatat beberapa crash `OutOfMemoryError`; perbaikan memori dan autosave menunggu validasi ulang pada perangkat.
 - Export title, audio, dan klip beresolusi tinggi perlu pengujian end-to-end.
 
@@ -74,7 +74,7 @@ Selesaikan sebelum menambah efek atau fitur AI baru.
   - Campur semua track pada preview dan export dengan sinkronisasi terhadap playhead; lindungi output dari clipping dan tampilkan waveform aktual.
   - Jadikan jumlah track dapat diperluas sesuai kemampuan perangkat, dengan batas resource yang jelas dan feedback bila batas tercapai.
 - **Audio A1 pada preview**
-  - Putar dan seek audio mengikuti playhead, termasuk offset, split, speed, mute, dan gain.
+  - Status saat ini: preview audio mengikuti playhead, offset/trim, split, speed, mute, gain, dan master volume; maksimal empat klip aktif dicampur, dengan peringatan jika batas terlampaui.
   - Sediakan kontrol volume per klip dan master dengan indikator mute yang jelas.
   - Tampilkan waveform hasil analisis media, bukan waveform dekoratif.
 - **Media bin**
@@ -89,6 +89,7 @@ Selesaikan sebelum menambah efek atau fitur AI baru.
 ### P2 — Mode Studio: Color, Title, dan Audio
 
 - **Keyframe editor**
+  - Status saat ini: kontrol transform global (posisi X/Y, skala, rotasi, opasitas), interpolasi, dan pengelolaan marker dasar tersedia; per-target dan kurva masih terbuka.
   - Edit posisi, skala, rotasi, opacity, dan properti title pada playhead.
   - Tambahkan keyframe, pilih/mindahkan/menghapus marker, serta pilih interpolasi linear atau easing.
   - Tampilkan kurva sederhana untuk pengguna lanjutan tanpa menghalangi edit dasar.

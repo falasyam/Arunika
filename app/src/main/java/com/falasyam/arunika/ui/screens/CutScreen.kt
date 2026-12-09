@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -48,11 +49,27 @@ import com.falasyam.arunika.model.*
 import com.falasyam.arunika.ui.resolveTitleFontFamily
 import com.falasyam.arunika.ui.components.ColorGradingOverlay
 import com.falasyam.arunika.ui.components.VideoPlayerView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CancellationException
 
 private const val MIN_SPLITTABLE_CLIP_MS = 1000L
 private const val TITLE_FRAME_RATE = 30
 private const val TIMELINE_MILLIS_PER_DP = 30f
+private const val MAX_SIMULTANEOUS_AUDIO_PREVIEW_CLIPS = 4
+
+private data class AudioPreviewSource(
+    val clipId: String,
+    val uriString: String,
+    val sourceOffsetMs: Long,
+    val durationMs: Long,
+    val speedMultiplier: Float
+)
 
 private fun splitOffsetAtPlayhead(clip: TimelineClip?, playheadMs: Long): Long? {
     if (clip == null || clip.durationMs < MIN_SPLITTABLE_CLIP_MS) return null
@@ -68,6 +85,14 @@ private fun TitleElement.durationMs(): Long =
 
 private fun timelineMsToTitleFrame(timeMs: Long): Int =
     (timeMs.coerceAtLeast(0L) * TITLE_FRAME_RATE / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+private fun TransformValues.valueFor(property: AnimProperty): Float = when (property) {
+    AnimProperty.POSITION_X -> posX
+    AnimProperty.POSITION_Y -> posY
+    AnimProperty.SCALE -> scale
+    AnimProperty.ROTATION -> rotation
+    AnimProperty.OPACITY -> opacity
+}
 
 /**
  * Tab 1: Cut & Assembly Editor
@@ -89,6 +114,7 @@ fun CutScreen(
     currentVideoUri: String? = null,
     onVideoUriChanged: (String?) -> Unit = {},
     currentTimeMs: Long = 0L,
+    masterVolume: Float = 1f,
     isPlaying: Boolean = false,
     onTogglePlay: () -> Unit = {},
     sharedExoPlayer: ExoPlayer? = null,
@@ -96,6 +122,19 @@ fun CutScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
+    var relinkClipId by remember { mutableStateOf<String?>(null) }
+    var inaccessibleMediaIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val audioPreviewPlayers = remember { mutableMapOf<String, ExoPlayer>() }
+    val loadedAudioPreviewSources = remember { mutableMapOf<String, AudioPreviewSource>() }
+    var audioPreviewErrorIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    DisposableEffect(audioPreviewPlayers) {
+        onDispose {
+            audioPreviewPlayers.values.forEach(ExoPlayer::release)
+            audioPreviewPlayers.clear()
+            loadedAudioPreviewSources.clear()
+        }
+    }
 
     // State Klip Video & Foto (Track V1)
     var videoClips by remember(initialClips) { mutableStateOf(initialClips) }
@@ -147,6 +186,36 @@ fun CutScreen(
             }
     }
 
+    val mediaUris = remember(videoClips, audioClips) {
+        (videoClips + audioClips).mapNotNull { clip ->
+            clip.uriString?.let { clip.id to it }
+        }
+    }
+    LaunchedEffect(mediaUris) {
+        val missingIds = withContext(Dispatchers.IO) {
+            mediaUris.mapNotNull { (clipId, uriString) ->
+                try {
+                    val descriptor = context.contentResolver.openFileDescriptor(
+                        Uri.parse(uriString),
+                        "r"
+                    )
+                    if (descriptor == null) {
+                        clipId
+                    } else {
+                        descriptor.close()
+                        null
+                    }
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    Log.w("CutScreen", "Media is unavailable: $uriString", exception)
+                    clipId
+                }
+            }.toSet()
+        }
+        inaccessibleMediaIds = missingIds
+    }
+
     // ID dan Tipe klip yang sedang aktif dipilih
     var selectedClipId by remember(initialClips, initialAudioClips) {
         mutableStateOf(initialClips.firstOrNull()?.id ?: initialAudioClips.firstOrNull()?.id ?: "")
@@ -166,7 +235,10 @@ fun CutScreen(
     var importDialogInitialTab by remember { mutableStateOf(0) } // 0: Video/Foto, 1: Audio
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showVolumeDialog by remember { mutableStateOf(false) }
-
+    var showKeyframeDialog by remember { mutableStateOf(false) }
+    var keyframeProperty by remember { mutableStateOf(AnimProperty.SCALE) }
+    var keyframeEasing by remember { mutableStateOf(EasingType.EASE_IN_OUT) }
+    var selectedKeyframeId by remember { mutableStateOf<String?>(null) }
     // Helper untuk mengekstrak durasi media fisik dari URI
     fun extractMediaDurationMs(uri: Uri, defaultDuration: Long): Long {
         return try {
@@ -276,6 +348,62 @@ fun CutScreen(
 
     // Posisi waktu Playhead saat ini dalam milidetik
     var currentPlayheadMs by remember { mutableStateOf(currentTimeMs) }
+
+    val relinkPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val clipId = relinkClipId
+        relinkClipId = null
+        if (uri == null || clipId == null) return@rememberLauncherForActivityResult
+
+        val target = (videoClips + audioClips).find { it.id == clipId }
+        if (target == null) {
+            Toast.makeText(context, "Klip yang akan ditautkan ulang tidak ditemukan.", Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (exception: Exception) {
+            Log.e("CutScreen", "Could not retain permission for relinked media $uri", exception)
+            Toast.makeText(context, "Izin akses permanen tidak tersedia; media belum ditautkan.", Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+
+        val canReadReplacement = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+        } catch (exception: Exception) {
+            Log.e("CutScreen", "Could not open relinked media $uri", exception)
+            false
+        }
+        if (!canReadReplacement) {
+            Toast.makeText(context, "File tidak dapat dibuka; media belum ditautkan.", Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+
+        val replacement = target.copy(
+            name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: target.name,
+            uriString = uri.toString()
+        )
+        if (target.mediaType == ClipMediaType.AUDIO) {
+            audioClips = audioClips.map { if (it.id == clipId) replacement else it }
+        } else {
+            clipThumbnails.remove(clipId)?.recycle()
+            videoClips = videoClips.map { if (it.id == clipId) replacement else it }
+        }
+        if (
+            target.mediaType != ClipMediaType.AUDIO &&
+            currentPlayheadMs >= target.startOffsetMs &&
+            currentPlayheadMs < target.startOffsetMs + target.durationMs
+        ) {
+            onVideoUriChanged(uri.toString())
+        }
+        Toast.makeText(context, "Media berhasil ditautkan ulang.", Toast.LENGTH_SHORT).show()
+    }
+
     val titleElements = titlingState?.elements?.toList().orEmpty()
     val totalTimelineDurationMs = remember(videoClips, audioClips, titleElements) {
         maxOf(
@@ -334,8 +462,112 @@ fun CutScreen(
     val previewVideoClip = videoClips.find {
         currentPlayheadMs >= it.startOffsetMs && currentPlayheadMs < it.startOffsetMs + it.durationMs
     }
+    val activeTimelineAudioClips = audioClips.filter { clip ->
+        currentPlayheadMs >= clip.startOffsetMs &&
+            currentPlayheadMs < clip.startOffsetMs + clip.durationMs
+    }
+    val activePlayableAudioClips = activeTimelineAudioClips.filter {
+        it.uriString != null && it.id !in inaccessibleMediaIds
+    }
+    val activeAudioSources = activePlayableAudioClips
+        .take(MAX_SIMULTANEOUS_AUDIO_PREVIEW_CLIPS)
+        .map { clip ->
+            AudioPreviewSource(
+                clipId = clip.id,
+                uriString = requireNotNull(clip.uriString),
+                sourceOffsetMs = clip.sourceOffsetMs,
+                durationMs = clip.durationMs,
+                speedMultiplier = clip.speedMultiplier
+            )
+        }
 
-    LaunchedEffect(previewVideoClip?.id) {
+    LaunchedEffect(activeAudioSources) {
+        val activeIds = activeAudioSources.mapTo(mutableSetOf()) { it.clipId }
+        audioPreviewPlayers.keys.filterNot { it in activeIds }.toList().forEach { clipId ->
+            audioPreviewPlayers.remove(clipId)?.release()
+            loadedAudioPreviewSources.remove(clipId)
+            audioPreviewErrorIds = audioPreviewErrorIds - clipId
+        }
+
+        activeAudioSources.forEach { source ->
+            val player = audioPreviewPlayers.getOrPut(source.clipId) {
+                ExoPlayer.Builder(context).build().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(C.USAGE_MEDIA)
+                            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                            .build(),
+                        false
+                    )
+                    addListener(object : Player.Listener {
+                        override fun onPlayerError(error: PlaybackException) {
+                            Log.e(
+                                "CutScreen",
+                                "Could not play audio clip ${source.clipId}",
+                                error
+                            )
+                            audioPreviewErrorIds = audioPreviewErrorIds + source.clipId
+                        }
+                    })
+                }
+            }
+            if (loadedAudioPreviewSources[source.clipId] != source) {
+                try {
+                    val endPositionMs = source.sourceOffsetMs +
+                        (source.durationMs * source.speedMultiplier).roundToInt()
+                    require(endPositionMs > source.sourceOffsetMs) {
+                        "Audio clip duration must be greater than zero."
+                    }
+                    val mediaItem = MediaItem.Builder()
+                        .setUri(Uri.parse(source.uriString))
+                        .setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(source.sourceOffsetMs)
+                                .setEndPositionMs(endPositionMs)
+                                .build()
+                        )
+                        .build()
+                    player.setMediaItem(mediaItem)
+                    player.playbackParameters = PlaybackParameters(
+                        source.speedMultiplier.coerceIn(0.1f, 4f)
+                    )
+                    player.prepare()
+                    loadedAudioPreviewSources[source.clipId] = source
+                    audioPreviewErrorIds = audioPreviewErrorIds - source.clipId
+                } catch (exception: Exception) {
+                    Log.e("CutScreen", "Could not prepare audio clip ${source.clipId}", exception)
+                    audioPreviewErrorIds = audioPreviewErrorIds + source.clipId
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(currentPlayheadMs, isPlaying, activeAudioSources, audioClips, masterVolume) {
+        activeAudioSources.forEach { source ->
+            val player = audioPreviewPlayers[source.clipId] ?: return@forEach
+            val clip = audioClips.find { it.id == source.clipId } ?: return@forEach
+            player.volume = (clip.volume * masterVolume).coerceIn(0f, 1f)
+            player.playbackParameters = PlaybackParameters(
+                clip.speedMultiplier.coerceIn(0.1f, 4f)
+            )
+            val relativeTimelineMs = (currentPlayheadMs - clip.startOffsetMs).coerceAtLeast(0L)
+            val desiredPositionMs = (relativeTimelineMs * clip.speedMultiplier)
+                .roundToInt()
+                .toLong()
+                .coerceAtLeast(0L)
+            val seekThresholdMs = if (isPlaying) 250L else 80L
+            if (kotlin.math.abs(player.currentPosition - desiredPositionMs) > seekThresholdMs) {
+                player.seekTo(desiredPositionMs)
+            }
+            if (isPlaying && source.clipId !in audioPreviewErrorIds) {
+                player.play()
+            } else {
+                player.pause()
+            }
+        }
+    }
+
+    LaunchedEffect(previewVideoClip?.id, previewVideoClip?.uriString) {
         onVideoUriChanged(previewVideoClip?.uriString)
     }
 
@@ -511,6 +743,88 @@ fun CutScreen(
                         )
                     }
                 }
+
+                activeClip?.takeIf { it.id in inaccessibleMediaIds }?.let { missingClip ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 48.dp, start = 8.dp, end = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Media offline: ${missingClip.name}",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            TextButton(
+                                onClick = {
+                                    relinkClipId = missingClip.id
+                                    val mimeType = when (missingClip.mediaType) {
+                                        ClipMediaType.VIDEO -> "video/*"
+                                        ClipMediaType.PHOTO -> "image/*"
+                                        ClipMediaType.AUDIO -> "audio/*"
+                                    }
+                                    relinkPickerLauncher.launch(arrayOf(mimeType))
+                                }
+                            ) {
+                                Text("Cari file")
+                            }
+                        }
+
+                        val failedAudioClip = activeTimelineAudioClips.firstOrNull {
+                            it.id in audioPreviewErrorIds
+                        }
+                        val inaccessibleAudioClip = activeTimelineAudioClips.firstOrNull {
+                            it.id in inaccessibleMediaIds
+                        }
+                        val sourceMissingAudioClip = activeTimelineAudioClips.firstOrNull {
+                            it.uriString == null
+                        }
+                        val audioPreviewStatus = when {
+                            failedAudioClip != null -> "Audio tidak dapat diputar: ${failedAudioClip.name}"
+                            inaccessibleAudioClip != null ->
+                                "Audio offline: ${inaccessibleAudioClip.name}. Gunakan Cari file untuk menautkan ulang."
+                            sourceMissingAudioClip != null ->
+                                "Sumber audio belum tersedia: ${sourceMissingAudioClip.name}."
+                            activePlayableAudioClips.size > MAX_SIMULTANEOUS_AUDIO_PREVIEW_CLIPS ->
+                                "Preview mencampur maksimal $MAX_SIMULTANEOUS_AUDIO_PREVIEW_CLIPS klip audio sekaligus."
+                            else -> null
+                        }
+                        audioPreviewStatus?.let { message ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(
+                                        top = if (activeClip?.id?.let { it in inaccessibleMediaIds } == true) {
+                                            96.dp
+                                        } else {
+                                            48.dp
+                                        }
+                                    )
+                            ) {
+                                Text(
+                                    text = message,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -657,21 +971,12 @@ fun CutScreen(
                     Icon(icon, contentDescription = "Volume / Mute Klip")
                 }
 
-                // 5. Tambah Keyframe Scale pada posisi playhead
+                // 5. Edit keyframes at the current playhead
                 IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        val currentTransform = keyframeState.interpolateTransform(currentPlayheadMs)
-                        val nextScale = if (currentTransform.scale >= 1.2f) 1.0f else currentTransform.scale + 0.1f
-                        keyframeState.addOrUpdateKeyframe(
-                            timeMs = currentPlayheadMs,
-                            property = AnimProperty.SCALE,
-                            value = nextScale
-                        )
-                    },
+                    onClick = { showKeyframeDialog = true },
                     enabled = hasSelectedClip
                 ) {
-                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Tambah keyframe")
+                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Edit keyframes")
                 }
 
                 // 6. Duplicate
@@ -1501,6 +1806,205 @@ fun CutScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showVolumeDialog = false }) { Text("Batal") }
+            }
+        )
+    }
+
+    if (showKeyframeDialog) {
+        val currentTransform = keyframeState.interpolateTransform(currentPlayheadMs)
+        var editValue by remember(showKeyframeDialog, keyframeProperty, currentPlayheadMs) {
+            mutableFloatStateOf(currentTransform.valueFor(keyframeProperty))
+        }
+        val selectedKeyframe = keyframeState.keyframes.find { it.id == selectedKeyframeId }
+        var markerTargetTimeMs by remember(selectedKeyframeId, selectedKeyframe?.timeMs) {
+            mutableFloatStateOf(selectedKeyframe?.timeMs?.toFloat() ?: 0f)
+        }
+        val markerRangeEndMs = maxOf(totalTimelineDurationMs, selectedKeyframe?.timeMs ?: 0L, 1L)
+        var showEasingOptions by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { showKeyframeDialog = false },
+            title = { Text("Editor Keyframe", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 480.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Playhead: ${currentPlayheadMs} ms",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AnimProperty.values().forEach { property ->
+                            FilterChip(
+                                selected = keyframeProperty == property,
+                                onClick = {
+                                    keyframeProperty = property
+                                    editValue = keyframeState
+                                        .interpolateTransform(currentPlayheadMs)
+                                        .valueFor(property)
+                                },
+                                label = { Text(property.label, maxLines = 1) }
+                            )
+                        }
+                    }
+
+                    val formattedValue = when (keyframeProperty) {
+                        AnimProperty.OPACITY -> "${(editValue * 100).roundToInt()}%"
+                        AnimProperty.ROTATION -> "${editValue.roundToInt()}°"
+                        else -> "%.2f".format(java.util.Locale.US, editValue)
+                    }
+                    Text(
+                        text = "${keyframeProperty.label}: $formattedValue",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    Slider(
+                        value = editValue.coerceIn(keyframeProperty.minVal, keyframeProperty.maxVal),
+                        onValueChange = { editValue = it },
+                        valueRange = keyframeProperty.minVal..keyframeProperty.maxVal
+                    )
+
+                    Text("Interpolasi", style = MaterialTheme.typography.labelLarge)
+                    Box {
+                        TextButton(onClick = { showEasingOptions = true }) {
+                            Text(keyframeEasing.displayName)
+                        }
+                        DropdownMenu(
+                            expanded = showEasingOptions,
+                            onDismissRequest = { showEasingOptions = false }
+                        ) {
+                            EasingType.values().forEach { easing ->
+                                DropdownMenuItem(
+                                    text = { Text(easing.displayName) },
+                                    onClick = {
+                                        keyframeEasing = easing
+                                        showEasingOptions = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val keyframe = keyframeState.addOrUpdateKeyframe(
+                                timeMs = currentPlayheadMs,
+                                property = keyframeProperty,
+                                value = editValue.coerceIn(keyframeProperty.minVal, keyframeProperty.maxVal),
+                                easing = keyframeEasing
+                            )
+                            selectedKeyframeId = keyframe.id
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (keyframeState.hasKeyframeAt(currentPlayheadMs, keyframeProperty)) {
+                                "Perbarui keyframe di playhead"
+                            } else {
+                                "Tambah keyframe di playhead"
+                            }
+                        )
+                    }
+
+                    Text("Keyframe timeline", style = MaterialTheme.typography.labelLarge)
+                    if (keyframeState.keyframes.isEmpty()) {
+                        Text(
+                            "Belum ada keyframe. Pilih properti, atur nilainya, lalu tambahkan di playhead.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        keyframeState.keyframes
+                            .sortedWith(compareBy<Keyframe> { it.timeMs }.thenBy { it.property.name })
+                            .forEach { keyframe ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(
+                                            if (keyframe.id == selectedKeyframeId) {
+                                                MaterialTheme.colorScheme.secondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainer
+                                            }
+                                        )
+                                        .clickable {
+                                            selectedKeyframeId = keyframe.id
+                                            keyframeProperty = keyframe.property
+                                            keyframeEasing = keyframe.easing
+                                            currentPlayheadMs = keyframe.timeMs
+                                        }
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "◆",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(end = 8.dp)
+                                    )
+                                    Text(
+                                        text = "${keyframe.timeMs} ms · ${keyframe.property.label} · ${keyframe.value}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                    }
+
+                    selectedKeyframe?.let { marker ->
+                        Text(
+                            text = "Geser marker: ${markerTargetTimeMs.roundToInt()} ms",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Slider(
+                            value = markerTargetTimeMs.coerceIn(0f, markerRangeEndMs.toFloat()),
+                            onValueChange = { markerTargetTimeMs = it },
+                            valueRange = 0f..markerRangeEndMs.toFloat()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    keyframeState.removeKeyframe(marker.id)
+                                    val moved = keyframeState.addOrUpdateKeyframe(
+                                        timeMs = markerTargetTimeMs.roundToInt()
+                                            .toLong()
+                                            .coerceIn(0L, markerRangeEndMs),
+                                        property = marker.property,
+                                        value = marker.value,
+                                        easing = marker.easing
+                                    )
+                                    selectedKeyframeId = moved.id
+                                },
+                                enabled = markerTargetTimeMs.roundToInt().toLong() != marker.timeMs
+                            ) {
+                                Text("Pindahkan")
+                            }
+                            TextButton(
+                                onClick = {
+                                    keyframeState.removeKeyframe(marker.id)
+                                    selectedKeyframeId = null
+                                }
+                            ) {
+                                Text("Hapus")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showKeyframeDialog = false }) {
+                    Text("Selesai")
+                }
             }
         )
     }

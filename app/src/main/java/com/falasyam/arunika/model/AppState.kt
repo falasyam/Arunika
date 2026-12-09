@@ -226,14 +226,14 @@ enum class ExportResolution(val label: String, val width: Int, val height: Int) 
 
 enum class ExportCodec(val label: String, val description: String) {
     H264("H.264 (AVC)", "Kompatibilitas universal SDR"),
-    H265_10BIT("H.265 (HEVC 10-bit)", "Standar kualitas tinggi HDR / Log"),
-    PRORES_PROXY("Apple ProRes Proxy", "Master arsip pascaproduksi")
+    H265("H.265 (HEVC)", "Dukungan encode bergantung pada perangkat"),
+    PRORES_PROXY("ProRes Proxy (belum didukung)", "Belum tersedia pada renderer")
 }
 
 class DeliverExportState {
     var resolution by mutableStateOf(ExportResolution.HD_1080P)
     var frameRate by mutableIntStateOf(30)
-    var codec by mutableStateOf(ExportCodec.H265_10BIT)
+    var codec by mutableStateOf(ExportCodec.H265)
     var bitrateMbps by mutableFloatStateOf(28.0f)
     var colorSpaceTag by mutableStateOf("Rec.709 SDR")
     var isExporting by mutableStateOf(false)

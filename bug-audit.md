@@ -20,7 +20,7 @@
 
 ### 3. Export Video Hanya Simulasi (Fake Progress Bar)
 - **Status:** ✅ **SELESAI** (Commit `feb39fd`)
-- **Solusi yang Diterapkan:** Mengimplementasikan hardware transcoding nyata menggunakan `androidx.media3.transformer.Transformer` & `MediaCodec` di `DeliverScreen.kt`. Color grading matrix dan custom LUT dibakar (*baked*) ke video hasil render, mendukung output H.264 & H.265 (HEVC), estimasi bitrate nyata, progress bar real-time dari `ProgressHolder`, penyimpanan otomatis ke direktori Movies, dan registrasi ke MediaStore.
+- **Solusi yang Diterapkan:** Mengimplementasikan hardware transcoding nyata menggunakan `androidx.media3.transformer.Transformer` & `MediaCodec` di `DeliverScreen.kt`. Color grading matrix dan custom LUT dibakar (*baked*) ke video hasil render, mendukung output H.264 dan H.265 sesuai dukungan perangkat, pilihan resolusi serta bitrate diterapkan pada pipeline, estimasi ukuran memakai durasi timeline, progress bar real-time dari `ProgressHolder`, penyimpanan otomatis ke direktori Movies, dan registrasi ke MediaStore. Frame rate output mengikuti klip sumber; ProRes dan ekspor HDR 10-bit belum didukung.
 
 ---
 
@@ -51,7 +51,9 @@
 - ✅ Hasil interpolasi keyframe untuk posisi, skala, rotasi, dan opasitas dibakar ke overlay title saat export klip video/foto dan jeda timeline.
 - ✅ Title, pemunculan berdasarkan frame/durasi, font, warna, serta animasi masuk diterapkan pada hasil export.
 - ✅ Overlay export menggunakan bitmap Canvas agar title kosong, teks biasa, dan caption tidak bergantung pada pengukuran layout teks Media3.
-- ⚠️ Kontrol untuk semua properti serta editing keyframe langsung di timeline masih belum lengkap.
+- ✅ Dialog Editor Keyframe mengatur posisi X/Y, skala, rotasi, dan opasitas pada playhead, dengan interpolasi Linear/Ease.
+- ✅ Marker keyframe dapat dipilih, dipindahkan, dihapus, dan diketuk untuk memindahkan playhead.
+- ⚠️ Keyframe transform masih berlaku global; belum dapat ditargetkan per klip/teks dan belum ada kurva animasi.
 
 ---
 
@@ -69,7 +71,8 @@
 **Status:** 🟡 **PARSIAL**
 - ✅ Kontrol volume clip mengubah nilai `TimelineClip.volume`; nilai clip video aktif diterapkan ke `ExoPlayer.volume`.
 - ✅ Export menerapkan volume per klip (termasuk track A1) dan master volume; mute berarti gain nol.
-- ⚠️ Track A1 belum diputar dalam preview timeline; Auto-Ducking juga belum berjalan saat preview.
+- ✅ Preview timeline memutar klip audio sesuai playhead, source offset/trim, speed, gain/mute, dan master volume; klip yang bertumpuk dicampur sampai batas 4 klip aktif.
+- ⚠️ Audio melebihi 4 klip aktif diberi peringatan dan tidak seluruhnya dipratinjau; waveform aktual, Auto-Ducking, serta validasi sinkronisasi pada perangkat masih pending.
 
 ---
 
@@ -134,8 +137,16 @@
 **Status:** 🟡 **PERBAIKAN DI WORKTREE, VALIDASI PERANGKAT PENDING**
 - Log Pixel 6a mencatat tiga crash `OutOfMemoryError` pada 12:39 dan 12:42; satu terjadi di thread ExoPlayer, satu pada Binder, dan satu saat SharedPreferences menulis autosave. Stack trace menunjukkan heap sudah hampir habis; belum membuktikan ExoPlayer sebagai sumber awal tekanan memori.
 - Thumbnail video sebelumnya menyimpan frame resolusi penuh untuk banyak klip. Ekstraksi kini dibatasi hingga 320 px, dijalankan di IO, dan bitmap dibersihkan saat klip atau layar dilepas.
-- Autosave kini menulis stream serialisasi secara atomik ke file, dengan migrasi dari format SharedPreferences lama.
+- Autosave kini menulis snapshot secara atomik, mempertahankan salinan snapshot valid sebelumnya, dan mencoba memulihkannya jika file utama rusak. Migrasi dari format SharedPreferences lama tetap didukung.
 - Perlu diuji pada perangkat dengan proyek berisi media resolusi tinggi untuk memastikan crash tidak berulang.
+
+### 22. Media Sumber Tidak Dapat Diakses Setelah Proyek Dibuka Kembali
+**Lokasi:** `CutScreen.kt`
+**Status:** ✅ **PENANGANAN OFFLINE & RELINK DIIMPLEMENTASIKAN; VALIDASI PERANGKAT PENDING**
+- Akses URI video, foto, dan audio diperiksa di thread IO tanpa menghapus referensi klip dari timeline.
+- Klip yang URI-nya tidak dapat dibuka menampilkan status media offline dan tindakan **Cari file** sesuai tipe media.
+- Relink mempertahankan durasi, posisi, gain, speed, dan edit klip; URI baru disimpan melalui autosave dan thumbnail video dibuat ulang.
+- Izin permanen dan kemampuan membuka file diverifikasi sebelum URI klip diganti; kegagalan ditampilkan secara eksplisit.
 
 ### 18. Force-Close saat Mengedit Text & Style
 **Lokasi:** `TitlingScreen.kt`, `VideoPlayerView.kt`
